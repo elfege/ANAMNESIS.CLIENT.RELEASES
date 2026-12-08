@@ -1,0 +1,15 @@
+{
+  "audience": "production",
+  "client_source_tree_sha256": "a55bb2fd1aaebe10e3335ac0c129188965cc633deb1fc4a28e11c80f2914665e",
+  "client_version": "0.3.0",
+  "independent_publication": "required; same-origin download is not an independent trust anchor",
+  "release_version": "v0.3.2",
+  "schema": "anamnesis.memory.client-distribution.v1",
+  "source_path": "clients/python",
+  "source_repository": "elfege/0_MOBIUS.ANAMNESIS.CHAT",
+  "source_revision": "77dc23609ae9bac2b037c4e07f6ef480c9a90874",
+  "source_zip_sha256": "414d4490ef4d8ed856837490db9825e0c451930845dc8ff4f11705b770b3acad",
+  "wheel_sha256": "9d65bd6664e0a2da19db7c4b519f0851856296f2acde133afbf49ad441f3dca4",
+  "worker_release_id": "nitro-1f3ab276c8f1-production-signer-r2",
+  "worker_release_record_sha256": "4288b00eaa51082f730140124f0c72c718ed54c185221be4c526439273db3649"
+}

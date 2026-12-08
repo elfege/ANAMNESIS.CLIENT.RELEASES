@@ -34,6 +34,14 @@ def installed_release():
     return value
 
 
+def supports_word_confirmation(enclave):
+    """Negotiate this enrolment field only with a measured image known to understand it."""
+    release = installed_release()
+    artifact = release['worker_artifact']
+    return (artifact.get('word_confirmation_v1') is True
+            and (enclave.pcr0, enclave.pcr8) == (artifact['pcr0'], artifact['pcr8']))
+
+
 def installed_policy():
     value = installed_release()
     if value.get('audience') != 'production':

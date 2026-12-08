@@ -26,6 +26,7 @@ attested enclave proves anything. So no secret is ever discarded because of a re
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
+from importlib.resources import files
 from pathlib import Path
 import secrets
 from typing import Callable
@@ -41,13 +42,15 @@ from .custody import open_custody, read_private_json, write_private_json
 from .errors import (CREDENTIAL_ALARMS, CredentialAlarm, LocalStateError, MemoryClientError, MemorySetAside, Refused,
                      ServiceUnavailable)
 from .sealing import (DeviceKey, RecoveryKeys, SealedRequest, SealingError, b64url, decode_b64, new_share, seal_request,
-                      verify_registry_view, verify_device_log)
+                      canonical_json, verify_pairing_document, verify_registry_view, verify_device_log)
+from .release import supports_word_confirmation
 from .transport import NOT_SENT, MemoryHttp
 
 FRESH_ENVELOPE = frozenset({'request_replayed', 'manifest_version_conflict'})
 RESEAL = frozenset({'request_sealed_before_enclave_boot', 'enclave_key_unknown'})
 CLIENT_NAME = 'anamnesis-chat-client'
 CANDIDATE_FIELDS = ('candidate_share', 'candidate_expires_at')
+PAIRING_REQUEST_SCHEMA = 'anamnesis.memory.device-pair-request.v1'
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,9 @@ class MemoryClient:
                                                keyring_module=keyring_module)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.api = MemoryHttp(config.base_url, config.username, (self._record() or {}).get('api_token'), http=http)
+        self._browser_sign_in = None
+        if self._record().get('browser_grant'):
+            self.api.token_provider = self.browser_sign_in.access_token
         self._enclave: AttestedEnclave | None = None
         self._capabilities: dict | None = None
 
@@ -151,10 +157,24 @@ class MemoryClient:
         write_private_json(self.state_path, state)
 
     def set_api_token(self, token: str) -> None:
+        if self._record().get('browser_grant'):
+            raise LocalStateError('disconnect_browser_grant_before_manual_key')
         if not isinstance(token, str) or not token.strip():
             raise LocalStateError('api_token_required')
         self._store(api_token=token.strip())
         self.api.token = token.strip()
+        self.api.token_provider = None
+
+    def finish_browser_sign_in(self):
+        """Complete an approved connection, returning only nonsecret status.
+
+        This never substitutes a new enrolment for missing memory custody. The
+        existing recovery and device checks still apply before any content call.
+        """
+        status = self.browser_sign_in.poll()
+        self.api.token_provider = self.browser_sign_in.access_token
+        self._capabilities = None
+        return status
 
     def _share(self, name: str = 'share') -> bytes:
         value = self._record().get(name)
@@ -181,6 +201,16 @@ class MemoryClient:
     @property
     def enrolled(self) -> bool:
         return 'share' in self._record()
+
+    @property
+    def browser_sign_in(self):
+        if self._browser_sign_in is None:
+            from .authorization import DeviceSignIn
+            self._browser_sign_in = DeviceSignIn(self.config.base_url, username=self.config.username,
+                                                custody=self.custody, http=self.api.http,
+                                                lock_path=(None if getattr(self.custody, 'path', None) is not None else
+                                                           self.home / 'state' / (self.config.account_key + '.browser-lock.sqlite3')))
+        return self._browser_sign_in
 
     # -- discovery -----------------------------------------------------------------------------------------
     def capabilities(self, *, refresh: bool = False) -> dict:
@@ -399,10 +429,161 @@ class MemoryClient:
         return secrets.token_urlsafe(length)[:length]
 
     # -- devices (contract 4a.2) ---------------------------------------------------------------------------
-    def begin_enrolment(self, *, key_storage: str = 'software') -> Enrolment:
+    def begin_pairing(self) -> dict:
+        """Persist fresh private keys before exposing their tenant-bound public proof.
+
+        Repeating this action returns the same candidate. It never replaces
+        existing enrollment, pending recovery material or an earlier candidate.
+        """
+        tenant = self.tenant_public_id  # network/token refresh precedes the custody transaction
+        with self.browser_sign_in._serialized():
+            return self._begin_pairing(tenant)
+
+    def _begin_pairing(self, tenant: str) -> dict:
         record = self._record()
         if 'share' in record:
             raise LocalStateError('already_enrolled_on_this_device')
+        if 'pairing_request' in record:
+            document, identifier = self._checked_pairing_request(record['pairing_request'])
+            device = self._device_key()
+            if (device is None or not device.phase2 or device.device_id != identifier
+                    or b64url(device.encryption_public_key) != document['device_encryption_public_key']):
+                raise CredentialAlarm('pairing_candidate_changed')
+            return record['pairing_request']
+        if any(name in record for name in ('pending_share', 'device_key', 'recovery_device_key')):
+            raise LocalStateError('memory_custody_pending')
+        device = DeviceKey.generate()
+        request = {'schema': PAIRING_REQUEST_SCHEMA, 'tenant_public_id': tenant,
+                   'candidate': device.pairing_document(tenant)}
+        self._store(device_key=device.to_pem().decode('ascii'),
+                    device_encryption_key=device.encryption_pem().decode('ascii'), key_storage='software',
+                    tenant_public_id=tenant, pairing_request=request)
+        return request
+
+    def _checked_pairing_request(self, request: dict) -> tuple[dict, str]:
+        if (not isinstance(request, dict) or set(request) != {'schema', 'tenant_public_id', 'candidate'}
+                or request['schema'] != PAIRING_REQUEST_SCHEMA):
+            raise CredentialAlarm('pairing_request_invalid')
+        if request['tenant_public_id'] != self.tenant_public_id:
+            raise CredentialAlarm('pairing_tenant_mismatch')
+        try:
+            identifier = verify_pairing_document(request['candidate'], tenant_public_id=self.tenant_public_id)
+        except SealingError as error:
+            raise CredentialAlarm(str(error)) from None
+        return request['candidate'], identifier
+
+    def pairing_summary(self, request: dict) -> dict:
+        """Validated public identity for the person to compare before approval.
+
+        The full fingerprint covers the exact candidate, including both keys
+        and its possession proof. It contains no secret or memory capability.
+        """
+        document, identifier = self._checked_pairing_request(request)
+        return {'tenant_public_id': self.tenant_public_id, 'device_id': identifier,
+                'candidate_sha256': hashlib.sha256(canonical_json(document)).hexdigest(),
+                'key_storage': document['key_storage']}
+
+    def approve_pairing(self, request: dict) -> dict:
+        """Explicit enrolled-device approval; never disclose S or another device's private keys.
+
+        The exact candidate hash is saved BEFORE sending. After an ambiguous
+        reply a retry recognises the same key in a verified registry; it does
+        not submit a second pairing or silently accept a different candidate.
+        """
+        document, identifier = self._checked_pairing_request(request)
+        device = self._device_key()
+        if device is None or not device.phase2 or not self.enrolled:
+            raise LocalStateError('enrolled_phase2_device_required')
+        fingerprint = hashlib.sha256(canonical_json(document)).hexdigest()
+        state = self._state()
+        approved = state.setdefault('pairing_approvals', {})
+        previous = approved.get(identifier)
+        if previous is not None and previous != fingerprint:
+            raise CredentialAlarm('pairing_candidate_changed')
+        _, view = self._device('list', {})
+        existing = next((d for d in view['devices'] if d.get('device_id') == identifier), None)
+        if existing is not None:
+            if existing.get('revoked_at') is not None:
+                raise CredentialAlarm('device_revoked')
+            if previous != fingerprint:
+                raise CredentialAlarm('pairing_candidate_already_registered')
+        else:
+            # Read state again: the verified list updated transparency/rollback state.
+            state = self._state()
+            state.setdefault('pairing_approvals', {})[identifier] = fingerprint
+            self._save_state(state)
+            _, view = self._device('pair', document)
+        state = self._state()
+        state['devices_known'] = sorted(set(state.get('devices_known', [])) | {identifier})
+        self._save_state(state)
+        return {'paired': True, 'device_id': identifier, 'registry': self._annotated(view)}
+
+    def complete_pairing(self) -> dict:
+        """Fetch S sealed only to this candidate, then prove it against the enclave before adoption.
+
+        Refusal headers are untrusted. Their decrypted value is only a pending
+        candidate until a fresh request succeeds with an enclave-signed view.
+        Every ambiguous outcome keeps private keys and pending custody for retry.
+        """
+        record = self._record()
+        request = record.get('pairing_request')
+        if request is None:
+            raise LocalStateError('pairing_request_required')
+        document, identifier = self._checked_pairing_request(request)
+        device = self._device_key()
+        if (device is None or not device.phase2 or device.device_id != identifier
+                or b64url(device.encryption_public_key) != document['device_encryption_public_key']):
+            raise CredentialAlarm('pairing_candidate_changed')
+        if self.enrolled:
+            return self.devices()
+        try:
+            self._device('list', {}, share_name=None, settle=False)
+        except Refused as refusal:
+            if refusal.code == 'device_unknown':
+                raise LocalStateError('pairing_approval_pending') from None
+            if refusal.code != 'key_share_required':
+                raise
+            try:
+                epoch, candidate = device.open_share(refusal.sealed_new_share, tenant_public_id=self.tenant_public_id)
+            except (SealingError, AttributeError):
+                raise CredentialAlarm('sealed_share_invalid') from None
+        else:
+            raise CredentialAlarm('pairing_share_proof_required')
+        if epoch < self._state().get('registry', {}).get('epoch', 0):
+            raise CredentialAlarm('registry_rollback_detected')
+        with self.browser_sign_in._serialized():
+            current = self._record()
+            if (current.get('pairing_request') != request
+                    or current.get('device_key') != record.get('device_key')
+                    or current.get('device_encryption_key') != record.get('device_encryption_key')):
+                raise CredentialAlarm('pairing_custody_changed')
+            self._store(pairing_share=b64url(candidate))
+        _, view = self._device('list', {}, share_name='pairing_share', settle=False)
+        own = next((d for d in view['devices'] if d.get('device_id') == identifier), None)
+        if (view.get('auth_phase') != 2 or view['epoch'] != epoch or own is None
+                or own.get('revoked_at') is not None or own.get('key_storage') != document['key_storage']):
+            raise CredentialAlarm('pairing_registry_mismatch')
+        with self.browser_sign_in._serialized():
+            current = self._record()
+            if (current.get('pairing_request') != request
+                    or current.get('device_key') != record.get('device_key')
+                    or current.get('device_encryption_key') != record.get('device_encryption_key')
+                    or ('share' in current and current['share'] != b64url(candidate))):
+                raise CredentialAlarm('pairing_custody_changed')
+            self._store(share=b64url(candidate), pairing_share=None, auth_phase=2)
+        self._trust_devices(view)
+        return self._annotated(view)
+
+    def begin_enrolment(self, *, key_storage: str = 'software') -> Enrolment:
+        with self.browser_sign_in._serialized():
+            return self._begin_enrolment(key_storage=key_storage)
+
+    def _begin_enrolment(self, *, key_storage: str) -> Enrolment:
+        record = self._record()
+        if 'share' in record:
+            raise LocalStateError('already_enrolled_on_this_device')
+        if 'pairing_request' in record:
+            raise LocalStateError('pairing_pending_complete_it')
         if 'pending_share' in record:
             raise LocalStateError('enrolment_pending_resume_it')
         if key_storage not in ('software', 'hardware'):
@@ -419,19 +600,81 @@ class MemoryClient:
         """Only after the user typed the phrase back; S, the device key and the tenant are persisted BEFORE sending."""
         if ' '.join(str(typed_phrase).lower().split()) != enrolment.phrase:
             raise LocalStateError('recovery_phrase_not_confirmed')
+        commitment = self._recovery_commitment(RecoveryKeys(recovery_entropy(enrolment.phrase)))
+        if commitment != self._recovery_commitment(enrolment.recovery):
+            raise LocalStateError('recovery_phrase_not_confirmed')
         tenant = self.tenant_public_id
-        self._store(pending_share=b64url(enrolment.share), device_key=enrolment.device.to_pem().decode('ascii'),
-                    key_storage=enrolment.key_storage, tenant_public_id=tenant,
-                    device_encryption_key=(enrolment.device.encryption_pem().decode('ascii')
-                                           if enrolment.device.phase2 else None))
-        return self._send_enrolment(enrolment.share, enrolment.device, enrolment.recovery, enrolment.key_storage)
+        receipt = None
+        if enrolment.device.phase2:
+            ceremony = files(__package__).joinpath('client.py').read_bytes()
+            receipt = enrolment.device.confirmation_receipt(
+                tenant, CLIENT_NAME + '/' + __version__, hashlib.sha256(ceremony).hexdigest())
+        # Share this SHORT local lock with credential refresh writers, including
+        # other processes. Never hold it across network I/O or token refresh.
+        with self.browser_sign_in._serialized():
+            record = self._record()
+            if 'share' in record:
+                raise LocalStateError('already_enrolled_on_this_device')
+            if 'pairing_request' in record:
+                raise LocalStateError('pairing_pending_complete_it')
+            if 'pending_share' in record:
+                raise LocalStateError('enrolment_pending_resume_it')
+            if any(name in record for name in ('device_key', 'recovery_device_key')):
+                raise LocalStateError('memory_custody_pending')
+            self._store(pending_share=b64url(enrolment.share), device_key=enrolment.device.to_pem().decode('ascii'),
+                        key_storage=enrolment.key_storage, tenant_public_id=tenant,
+                        enrolment_recovery_public_keys=commitment, unnegotiated_word_confirmation=receipt,
+                        device_encryption_key=(enrolment.device.encryption_pem().decode('ascii')
+                                               if enrolment.device.phase2 else None))
+        return self._send_enrolment(enrolment.share, enrolment.device, enrolment.recovery, enrolment.key_storage,
+                                    receipt=self._pending_confirmation(enrolment.share))
 
-    def _send_enrolment(self, share, device, recovery, key_storage) -> dict:
+    def _pending_confirmation(self, share):
+        # Preserve the original returned words and keys across attestation/network failure.
+        # A local candidate is never sent until the measured release advertises this capability.
+        record = self._record()
+        candidate = record.get('unnegotiated_word_confirmation')
+        if candidate is None:
+            return record.get('pending_word_confirmation')
+        supported = supports_word_confirmation(self.enclave())
+        with self.browser_sign_in._serialized():
+            current = self._record()
+            if current.get('pending_share') != b64url(share):
+                raise CredentialAlarm('enrolment_custody_changed')
+            if 'unnegotiated_word_confirmation' not in current:
+                return current.get('pending_word_confirmation')
+            if current['unnegotiated_word_confirmation'] != candidate:
+                raise CredentialAlarm('enrolment_custody_changed')
+            receipt = candidate if supported else None
+            self._store(unnegotiated_word_confirmation=None, pending_word_confirmation=receipt)
+            return receipt
+
+    @staticmethod
+    def _recovery_commitment(recovery: RecoveryKeys) -> dict:
+        return {'signing': b64url(recovery.public_key), 'encryption': b64url(recovery.encryption_public_key)}
+
+    def _adopt_enrolment(self, share: bytes, device: DeviceKey, view: dict) -> None:
+        with self.browser_sign_in._serialized():
+            current = self._record()
+            if (current.get('device_key') != device.to_pem().decode('ascii')
+                    or current.get('device_encryption_key') != (
+                        device.encryption_pem().decode('ascii') if device.phase2 else None)
+                    or ('share' in current and current['share'] != b64url(share))
+                    or ('share' not in current and current.get('pending_share') != b64url(share))):
+                raise CredentialAlarm('enrolment_custody_changed')
+            receipt = current.get('pending_word_confirmation')
+            if receipt is not None and view.get('word_confirmation') != receipt:
+                raise CredentialAlarm('word_confirmation_receipt_mismatch')
+            self._store(share=b64url(share), pending_share=None, pending_word_confirmation=None)
+
+    def _send_enrolment(self, share, device, recovery, key_storage, *, receipt) -> dict:
         document = {'key_share': b64url(share), 'device_public_key': b64url(device.public_key), 'algorithm': 'ES256',
                     'key_storage': key_storage, 'recovery_public_key': b64url(recovery.public_key),
                     'recovery_encryption_public_key': b64url(recovery.encryption_public_key)}
         if device.phase2:
             document['device_encryption_public_key'] = b64url(device.encryption_public_key)
+            if receipt is not None:
+                document['word_confirmation'] = receipt
         try:
             _, view = self._device('enrol-first', document, share_name=None, settle=False)
         except Refused as error:
@@ -440,29 +683,194 @@ class MemoryClient:
             if error.code in ('tenant_already_enrolled', 'tenant_has_data_without_registry'):
                 raise CredentialAlarm(error.code, status=error.status) from None
             raise
-        self._store(share=self._record()['pending_share'], pending_share=None)
+        self._adopt_enrolment(share, device, view)
         self._trust_devices(view)
         return self._annotated(view)
 
-    def resume_enrolment(self, phrase: str) -> dict:
-        """After a lost enrolment reply: probe with the pending S; re-send it only if the account is not enrolled."""
+    def resume_enrolment(self, phrase: str, *, require_verified_backup: bool = False) -> dict:
+        """Resume a lost reply without replacing pending S/keys.
+
+        New setups always bind the phrase's public keys before any probe.
+        Historical manual callers remain supported without that commitment,
+        but their returned recovery_backup_verified is explicitly false. A
+        private browser setup must require_verified_backup=True.
+        """
         recovery = RecoveryKeys(recovery_entropy(phrase))
         record = self._record()
         if 'pending_share' not in record:
             raise LocalStateError('no_pending_enrolment')
+        commitment = record.get('enrolment_recovery_public_keys')
+        if commitment is None and require_verified_backup:
+            raise LocalStateError('legacy_pending_recovery_backup_unverified')
+        if commitment is not None and commitment != self._recovery_commitment(recovery):
+            raise LocalStateError('recovery_phrase_not_confirmed')
+        receipt = self._pending_confirmation(self._share('pending_share'))
         try:
-            _, view = self._device('list', {}, share_name='pending_share', settle=False)
+            request = {'include_word_confirmation': True} if receipt is not None else {}
+            _, view = self._device('list', request, share_name='pending_share', settle=False)
         except CredentialAlarm as alarm:
             if alarm.code != 'tenant_not_enrolled':
                 raise
-            return self._send_enrolment(self._share('pending_share'), self._device_key(),
-                                        recovery, record.get('key_storage', 'software'))
-        self._store(share=record['pending_share'], pending_share=None)
+            result = self._send_enrolment(self._share('pending_share'), self._device_key(),
+                                          recovery, record.get('key_storage', 'software'),
+                                          receipt=receipt)
+            return {**result, 'recovery_backup_verified': commitment is not None}
+        self._adopt_enrolment(decode_b64(record['pending_share'], length=32), self._device_key(), view)
         self._trust_devices(view)
-        return self._annotated(view)
+        return {**self._annotated(view), 'recovery_backup_verified': commitment is not None}
 
-    def devices(self) -> dict:
-        return self._annotated(self._device('list', {})[1])
+    def check_hosted_recovery_setup(self) -> bool:
+        """Ask the measured worker about recovery setup on this device. This check issues no connector grant."""
+        device = self._device_key()
+        if not self.enrolled or device is None or not device.phase2:
+            raise LocalStateError('enrolled_phase2_device_required')
+        challenge = secrets.token_hex(32)
+        _, view = self._device('list', {'hosted_recovery_challenge': challenge})
+        evidence = view.get('hosted_recovery_check')
+        if (not isinstance(evidence, dict) or set(evidence) != {'challenge', 'device_id', 'confirmed'}
+                or evidence.get('challenge') != challenge
+                or evidence.get('device_id') != device.device_id or type(evidence.get('confirmed')) is not bool):
+            raise ServiceUnavailable('hosted_recovery_check_unavailable')
+        return evidence['confirmed']
+
+    def review_hosted_request(self, user_code: str, *, choose: Callable[[dict], tuple[list[str], int] | None]) -> bool:
+        """Show a request from the measured issuer; record only the scopes and UTC expiry the user selects.
+
+        The caller presents the summary in a trusted local interface and returns None to dismiss.
+        A successful return records a selection only. It cannot connect a provider or yield a token.
+        """
+        return bool(self._choose_hosted_request(user_code, choose=choose, step_up=None))
+
+    def approve_hosted_request(self, user_code: str, *, choose: Callable, step_up: Callable) -> dict | None:
+        """Approve one measured request on this enrolled device after fresh ordinary account step-up."""
+        if not callable(step_up):
+            raise LocalStateError('hosted_step_up_required')
+        return self._choose_hosted_request(user_code, choose=choose, step_up=step_up)
+
+    def _hosted_log(self, reply, registry):
+        head = registry.get('hosted_grant_head')
+        log = reply.get('hosted_grant_log')
+        if not isinstance(head, dict) or not isinstance(log, list):
+            raise CredentialAlarm('hosted_grant_log_invalid')
+        registry_id = registry['transparency']['registry_id']
+        cursor = hashlib.sha256(canonical_json(['anamnesis.memory.grant-log.v1', registry_id,
+                                                str(self.tenant_public_id)])).hexdigest()
+        state = self._state()
+        previous = state.get('hosted_grant_log', {'size': 0, 'head': cursor})
+        if (previous['size'] > len(log) or head.get('grant_log_size') != len(log)
+                or head.get('registry_id') != registry_id):
+            raise CredentialAlarm('hosted_grant_log_rollback')
+        for n, event in enumerate(log):
+            if event.get('seq') != n + 1 or event.get('prev') != cursor:
+                raise CredentialAlarm('hosted_grant_log_invalid')
+            if previous['size'] == n and previous['head'] != cursor:
+                raise CredentialAlarm('hosted_grant_log_rollback')
+            cursor = hashlib.sha256(canonical_json(event)).hexdigest()
+        if cursor != head.get('grant_log_head') or (len(log) == previous['size'] and previous['head'] != cursor):
+            raise CredentialAlarm('hosted_grant_log_rollback')
+        state['hosted_grant_log'] = {'size': len(log), 'head': cursor}
+        self._save_state(state)
+        return head
+
+    def hosted_grants(self):
+        reply, registry = self._device('hosted-consent', {'action': 'list-grants'})
+        self._hosted_log(reply, registry)
+        return reply['hosted_grants']
+
+    def revoke_hosted_grant(self, grant_id: str):
+        reply, registry = self._device('hosted-consent', {'action': 'revoke-grant', 'grant_id': grant_id})
+        self._hosted_log(reply, registry)
+        if not any(g['grant_id'] == grant_id and g['status'] == 'revoked' for g in reply['hosted_grants']):
+            raise ServiceUnavailable('hosted_revocation_unavailable')
+
+    def _choose_hosted_request(self, user_code, *, choose, step_up):
+        summary, pending, head = self._inspect_hosted_request(user_code, active=step_up is not None)
+        decision = choose(summary)
+        if decision is None:
+            return None
+        selection = self._hosted_selection(pending, head, *decision)
+        if step_up:
+            import copy
+            receipt = step_up(tenant=str(self.tenant_public_id), device_id=self._device_key().device_id,
+                              selection=copy.deepcopy(selection), request_expires_at=pending['expires_at'])
+            return self._approve_hosted_selection(selection, receipt)
+        selection.update(schema='anamnesis.memory.inactive-hosted-confirmation.v1', action='record-inactive')
+        try:
+            result, _ = self._device('hosted-consent', selection)
+        except httpx.TransportError:
+            # The first write may have succeeded. Only settle the exact choice, at its original registry head.
+            result, _ = self._device('hosted-consent', selection)
+        if result.get('inactive_confirmation_sha256') != hashlib.sha256(canonical_json(selection)).hexdigest():
+            raise ServiceUnavailable('hosted_confirmation_unavailable')
+        return True
+
+    def _inspect_hosted_request(self, user_code, *, active):
+        """Keep the registry head and request binding on the enrolled device until approval."""
+        device = self._device_key()
+        if not self.enrolled or device is None or not device.phase2:
+            raise LocalStateError('enrolled_phase2_device_required')
+        if not isinstance(user_code, str) or len(user_code) != 12 or not user_code.isascii() or not user_code.isdigit():
+            raise LocalStateError('hosted_request_code_invalid')
+        action = 'review-active' if active else 'review'
+        reply, view = self._device('hosted-consent', {'action': action, 'user_code': user_code})
+        pending, label = reply.get('hosted_request'), reply.get('private_memory_label')
+        if (not isinstance(pending, dict) or set(pending) != {
+                'request_id', 'request_digest', 'provider', 'issuer', 'resource', 'client_id', 'redirect_uri',
+                'scopes', 'created_at', 'expires_at', 'grant_lifetime_seconds'} or not isinstance(label, str)
+                or not label or view.get('auth_phase') != 2):
+            raise ServiceUnavailable('hosted_request_unavailable')
+        head = {**view['transparency'], 'registry_version': view['version'], 'epoch': view['epoch']}
+        if active:
+            head = self._hosted_log(reply, view)
+        # The callback sees only display fields. Keep the authenticated binding private and immutable across prompts.
+        summary = {k: pending[k] for k in ('provider', 'issuer', 'resource', 'client_id', 'redirect_uri',
+                                            'created_at', 'expires_at', 'grant_lifetime_seconds')}
+        summary.update(private_memory_label=label, scopes=tuple(pending['scopes']))
+        return summary, pending, head
+
+    def _hosted_selection(self, pending, head, scopes, expiry):
+        if (not isinstance(scopes, (tuple, list)) or not scopes or not all(isinstance(scope, str) for scope in scopes)
+                or len(set(scopes)) != len(scopes) or not set(scopes) <= set(pending['scopes']) or type(expiry) is not int
+                or not int(self.clock().timestamp()) < expiry <= pending['created_at'] + pending['grant_lifetime_seconds']):
+            raise LocalStateError('hosted_request_selection_invalid')
+        selection = {'issuer_request_id': pending['request_id'],
+                     'request_digest': pending['request_digest'], 'approved_scopes': sorted(scopes),
+                     'grant_expires_at': expiry, 'expected_head': head}
+        return selection
+
+    def _approve_hosted_selection(self, selection, receipt):
+        result, registry = self._device('hosted-consent', {**selection, 'schema': 'anamnesis.memory.active-hosted-approval.v1',
+                                                            'action': 'approve-grant', 'account_step_up': receipt})
+        self._hosted_log(result, registry)
+        grant = next((g for g in result['hosted_grants'] if g['grant_id'] == result.get('approved_grant_id')), None)
+        if (not grant or grant['status'] not in ('awaiting_provider', 'active') or grant['scopes'] != selection['approved_scopes']
+                or grant['expires_at'] != selection['grant_expires_at'] or grant['authorizer'] != self._device_key().device_id):
+            raise ServiceUnavailable('hosted_grant_unavailable')
+        state = self._state()
+        state['devices_known'] = sorted(set(state.get('devices_known', [])) | {grant['device_id']})
+        self._save_state(state)
+        return grant
+
+    def memory_label(self) -> str | None:
+        """Read the private memory label on an enrolled device, or None before first setup."""
+        reply, _ = self._device('memory-label', {})
+        if 'private_memory_label' not in reply or not isinstance(reply['private_memory_label'], (str, type(None))):
+            raise ServiceUnavailable('memory_label_unavailable')
+        return reply['private_memory_label']
+
+    def set_memory_label(self, label: str, *, previous: str | None = None) -> None:
+        """Set the label, or change it by supplying the previously displayed value."""
+        reply, _ = self._device('memory-label', {'label': label, 'expected_label': previous})
+        if reply.get('private_memory_label') != label or label is None:
+            raise ServiceUnavailable('memory_label_unavailable')
+
+    def devices(self, *, include_word_confirmation: bool = False) -> dict:
+        """List devices. Explicitly request the first device's signed receipt when needed."""
+        request = {'include_word_confirmation': True} if include_word_confirmation else {}
+        _, view = self._device('list', request)
+        if include_word_confirmation and 'word_confirmation' not in view:
+            raise ServiceUnavailable('word_confirmation_view_unavailable')
+        return self._annotated(view)
 
     def _replay_horizon(self) -> timedelta:
         """How long a sealed request can still be executed: the published replay window plus the future skew."""

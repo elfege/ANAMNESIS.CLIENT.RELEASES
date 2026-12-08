@@ -11,6 +11,16 @@ class Refused(MemoryClientError):
     """A coded refusal the service answered; the request had no effect unless the contract says otherwise."""
 
 
+class PaymentRequired(Refused):
+    """The account needs a memory allowance. Only the known billing page can be offered to the user."""
+
+    message = 'You need an active memory plan or trial. Check your plan in Plans & usage.'
+
+    def __init__(self, billing_url: str | None):
+        super().__init__('payment_required', status=402)
+        self.billing_url = billing_url
+
+
 class CredentialAlarm(Refused):
     """QC 72138 F3: a settled current S was refused (key_share_invalid, tenant_not_enrolled,
     tenant_has_data_without_registry), or both S' and S were. The client alarms the user, never re-enrols

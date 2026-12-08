@@ -8,11 +8,11 @@ travel in clear text, so plain http:// is accepted for a loopback gateway only (
 import base64
 import ipaddress
 import re
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
-from .errors import EmbeddingRefused, LocalStateError, MemoryClientError, Refused, ServiceUnavailable
+from .errors import EmbeddingRefused, LocalStateError, MemoryClientError, PaymentRequired, Refused, ServiceUnavailable
 
 CODE = re.compile(r'^[a-z][a-z0-9_]{2,63}$')
 ENVELOPE = 'application/octet-stream'
@@ -45,19 +45,32 @@ class MemoryHttp:
         require_safe_base_url(base_url)
         self.root = base_url.rstrip('/') + '/' + quote(username, safe='') + '/api'
         self.token = token
+        # Optional private runtime custody hook. Browser-granted credentials may
+        # refresh here without ever becoming a command argument or tool result.
+        self.token_provider = None
         self.http = http or httpx.Client(timeout=timeout, follow_redirects=False)
 
     def _bearer(self) -> dict:
+        if self.token_provider is not None:
+            self.token = self.token_provider()
         if not self.token:
             raise MemoryClientError('api_token_required')
         return {'Authorization': 'Bearer ' + self.token}
 
-    @staticmethod
-    def _raise(response: httpx.Response):
+    def _raise(self, response: httpx.Response):
         try:
-            detail = response.json().get('detail')
-        except (ValueError, AttributeError):
-            detail = None
+            body = response.json()
+        except ValueError:
+            body = None
+        detail = body.get('detail') if isinstance(body, dict) else None
+        if response.status_code == 402:
+            if detail == 'payment_required':
+                # This refusal is unsigned. Build the link from our configured origin and use client-owned copy.
+                path = '/app/#plans'
+                url = urljoin(self.root, path)
+                raise PaymentRequired(url if body.get('billing_url') in (path, url) else None)
+            # A spurious envelope, size or retry code on a 402 must never trigger another billable request.
+            raise MemoryClientError('http_402', status=402)
         retry = response.headers.get('retry-after')
         retry_after = int(retry) if retry and retry.isdigit() else None
         if isinstance(detail, str) and CODE.match(detail):
@@ -79,14 +92,14 @@ class MemoryHttp:
                                 detail=text)
 
     def capabilities(self) -> dict:
-        response = self.http.get(self.root, headers=self._bearer())
+        response = self.http.get(self.root, headers=self._bearer(), follow_redirects=False)
         if response.status_code != 200:
             self._raise(response)
         return response.json()
 
     def attestation(self) -> bytes:
         """Public and bearer-free: the document is verified by the client, never trusted because of who relayed it."""
-        response = self.http.get(self.root + '/attestation')
+        response = self.http.get(self.root + '/attestation', follow_redirects=False)
         if response.status_code != 200:
             self._raise(response)
         try:
@@ -96,13 +109,13 @@ class MemoryHttp:
 
     def device(self, operation: str, envelope: bytes) -> bytes:
         response = self.http.post(f'{self.root}/devices/{operation}', content=envelope,
-                                  headers={**self._bearer(), 'Content-Type': ENVELOPE})
+                                  headers={**self._bearer(), 'Content-Type': ENVELOPE}, follow_redirects=False)
         if response.status_code != 200:
             self._raise(response)
         return response.content
 
     def device_log(self) -> dict:
-        response = self.http.get(self.root + '/devices/log', headers=self._bearer())
+        response = self.http.get(self.root + '/devices/log', headers=self._bearer(), follow_redirects=False)
         if response.status_code != 200:
             self._raise(response)
         return response.json()
@@ -112,7 +125,8 @@ class MemoryHttp:
         params = {name: value for name, value in (('project_id', project_id), ('token_budget', token_budget),
                                                   ('details', details)) if value is not None}
         response = self.http.post(f'{self.root}/{verb}', content=envelope, params=params,
-                                  headers={**self._bearer(), 'Content-Type': ENVELOPE, 'Idempotency-Key': idempotency_key})
+                                  headers={**self._bearer(), 'Content-Type': ENVELOPE, 'Idempotency-Key': idempotency_key},
+                                  follow_redirects=False)
         if response.status_code != 200:
             self._raise(response)
         return response.content, response.headers.get('x-memory-receipt')

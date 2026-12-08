@@ -27,7 +27,7 @@ from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -40,6 +40,7 @@ INFO_REQUEST = b'anamnesis.chat protected memory envelope v1 request'
 INFO_RESPONSE = b'anamnesis.chat protected memory envelope v1 response'
 P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 BINDING_PREFIX = b'cm1-binding|'
+PAIR_PREFIX = b'cm1-pair|'
 SEALED_BOX_INFO = b'anamnesis.chat recovery sealed box v1'
 SHARE_BYTES = 32
 BINDING_FIELDS = ('operation', 'project_id', 'request_id', 'issued_at', 'payload_sha256', 'response_key',
@@ -192,6 +193,29 @@ class DeviceKey:
         return {'device_id': self.device_id, 'algorithm': 'ES256',
                 'value': b64url(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}
 
+    def confirmation_receipt(self, tenant, client_release, ceremony_sha256) -> dict:
+        """Sign the public identity of a completed setup using the independent device key."""
+        statement = {'schema': 'anamnesis.memory.word-confirmation.v1', 'tenant': str(UUID(str(tenant))),
+                     'device_id': self.device_id, 'client_release': client_release,
+                     'ceremony_sha256': ceremony_sha256}
+        message = b'cm1-word-confirmation|' + canonical_json(statement)
+        r, s = decode_dss_signature(self._private.sign(message, ec.ECDSA(hashes.SHA256())))
+        return {**statement, 'signature': b64url(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}
+
+    def pairing_document(self, tenant_public_id, *, key_storage: str = 'software') -> dict:
+        """Public proof binding this new device's two distinct keys to one tenant."""
+        if not self.phase2 or key_storage not in ('software', 'hardware'):
+            raise SealingError('pairing_request_invalid')
+        document = {'device_public_key': b64url(self.public_key), 'algorithm': 'ES256',
+                    'key_storage': key_storage, 'device_encryption_public_key': b64url(self.encryption_public_key)}
+        message = PAIR_PREFIX + canonical_json({'tenant_hint': str(UUID(str(tenant_public_id))),
+                                               **{k: document[k] for k in (
+                                                   'device_public_key', 'device_encryption_public_key', 'key_storage')}})
+        r, s = decode_dss_signature(self._private.sign(message, ec.ECDSA(hashes.SHA256())))
+        document['new_device_signature'] = {'device_id': self.device_id, 'algorithm': 'ES256',
+                                           'value': b64url(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}
+        return document
+
     def open_share(self, blob: bytes, *, tenant_public_id) -> tuple[int, bytes]:
         if not self.phase2 or type(blob) is not bytes or len(blob) != 133:
             raise SealingError('sealed_share_invalid')
@@ -216,6 +240,35 @@ class SealedRequest:
 
     def open(self, response: bytes) -> dict:
         return open_response(self.client_private_key, self.enclave_public_key, response)
+
+
+def verify_pairing_document(document: dict, *, tenant_public_id) -> str:
+    """Validate a relayed candidate before an enrolled device authorises it."""
+    try:
+        if (not isinstance(document, dict) or set(document) != {'device_public_key', 'algorithm', 'key_storage',
+                'device_encryption_public_key', 'new_device_signature'}
+                or document['algorithm'] != 'ES256' or document['key_storage'] not in ('software', 'hardware')):
+            raise ValueError
+        point = decode_b64(document['device_public_key'], length=65)
+        encryption = decode_b64(document['device_encryption_public_key'], length=65)
+        if point == encryption:
+            raise ValueError
+        public = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point)
+        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), encryption)
+        device_id = hashlib.sha256(point).hexdigest()
+        proof = document['new_device_signature']
+        if (not isinstance(proof, dict) or set(proof) != {'device_id', 'algorithm', 'value'}
+                or proof['algorithm'] != 'ES256' or proof['device_id'] != device_id):
+            raise ValueError
+        signature = decode_b64(proof['value'], length=64)
+        message = PAIR_PREFIX + canonical_json({'tenant_hint': str(UUID(str(tenant_public_id))),
+                                               **{k: document[k] for k in (
+                                                   'device_public_key', 'device_encryption_public_key', 'key_storage')}})
+        public.verify(encode_dss_signature(int.from_bytes(signature[:32], 'big'),
+                                          int.from_bytes(signature[32:], 'big')), message, ec.ECDSA(hashes.SHA256()))
+        return device_id
+    except (ValueError, TypeError, KeyError, InvalidSignature):
+        raise SealingError('pairing_request_invalid') from None
 
 
 def sealed_payload(document: dict, *, operation: str, tenant_public_id, response_key: bytes, enclave_public_key: bytes,

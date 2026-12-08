@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anamnesis-chat-client"
-version = "0.2.0"
+version = "0.3.0"
 description = "Minimal anamnesis.chat protected memory client: holds the secret S, seals contract 4a envelopes, imports Claude Code sessions"
 requires-python = ">=3.12"
 # The client holds the tenant secret S, so it carries no server code and the smallest dependency set:

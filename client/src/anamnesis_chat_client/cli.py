@@ -11,6 +11,8 @@ The attestation policy accepts AWS Nitro only (the root is pinned in the package
 """
 
 import argparse
+from dataclasses import asdict
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -25,7 +27,8 @@ from .claude_code import ClaudeCodeImport
 from .client import MemoryClient
 from .config import ClientConfig
 from .custody import CustodyError
-from .errors import CredentialAlarm, LocalStateError, MemoryClientError, MemorySetAside, Refused, ServiceUnavailable
+from .errors import (CredentialAlarm, LocalStateError, MemoryClientError, MemorySetAside, PaymentRequired, Refused,
+                     ServiceUnavailable)
 from .release import PRODUCTION_GATEWAY, installed_policy, installed_release
 
 HOME_ENV = 'ANAMNESIS_CHAT_CLIENT_HOME'
@@ -70,6 +73,19 @@ def parser() -> argparse.ArgumentParser:
     connect = commands.add_parser('connect', help='connect this device using the independently authenticated installed release')
     connect.add_argument('--username', required=True)
     connect.add_argument('--custody', choices=('auto', 'keyring', 'file'), default='auto')
+    connect.add_argument('--browser', action='store_true', help='approve in your browser instead of pasting an access key')
+    connect.add_argument('--client-id', help='published registered runtime client id; required with --browser')
+    connect.add_argument('--device-name', default='AI tool runtime', help='name shown on the approval screen')
+    commands.add_parser('finish-browser-sign-in', help='one poll of your browser approval; returns no credentials')
+    commands.add_parser('disconnect-browser', help='revoke this runtime connection, preserving encrypted memory custody')
+    commands.add_parser('approve-hosted-request', help='connect your own web chat after fresh account authentication')
+    commands.add_parser('list-hosted-grants', help='see the web chats connected to your memory')
+    revoke_hosted = commands.add_parser('revoke-hosted-grant', help='disconnect a web chat from your memory')
+    revoke_hosted.add_argument('grant_id')
+    commands.add_parser('review-hosted-request', help='review a connection request from your own browser on this device')
+    commands.add_parser('set-memory-label', help='choose or change your private memory label on an enrolled device')
+    commands.add_parser('request-pairing', help='prepare a public pairing request for a tool with its own private custody')
+    commands.add_parser('finish-pairing', help='verify approval of this tool by an existing memory device')
     commands.add_parser('release-info', help='show the immutable release bundled with this client; no account request')
 
     init = commands.add_parser('init', help='save the gateway, username and attestation policy; read the API token from stdin')
@@ -81,7 +97,9 @@ def parser() -> argparse.ArgumentParser:
     enrol = commands.add_parser('enrol', help='create S and the 24-word phrase here and enrol this first device')
     enrol.add_argument('--key-storage', choices=('software', 'hardware'), default='software')
     commands.add_parser('resume-enrolment', help='after a lost enrolment reply; reads the phrase from stdin')
-    commands.add_parser('devices', help='the enclave-signed device registry')
+    devices = commands.add_parser('devices', help='the enclave-signed device registry')
+    devices.add_argument('--check-hosted-recovery', action='store_true',
+                         help='check the recorded recovery setup on this device without granting access')
     commands.add_parser('rotate', help='rotate S (phase 1 needs the phrase, read from stdin)')
     commands.add_parser('settle-rotation', help='resolve an interrupted rotation (S\' first, then S)')
     commands.add_parser('recover', help='no device left: recover S with the phrase (stdin), then rotate it')
@@ -149,6 +167,8 @@ def run(arguments, *, http=None, keyring_module=None, policy_loader=load_policy)
         _out(installed_release())
         return 0
     if args.command == 'connect':
+        if args.browser != bool(args.client_id):
+            raise LocalStateError('browser_sign_in_requires_client_id')
         if not args.username or not all(c.isascii() and (c.isalnum() or c in '_-') for c in args.username):
             raise LocalStateError('username_invalid')
         policy = installed_policy()  # rejects qualification-only records and any altered embedded measurements
@@ -159,11 +179,18 @@ def run(arguments, *, http=None, keyring_module=None, policy_loader=load_policy)
             if (existing.base_url != config.base_url or existing.username != config.username
                     or existing.attestation.to_json() != config.attestation.to_json()):
                 raise LocalStateError('client_already_initialised')
-            _out({'configured': True, 'already_configured': True, 'memory_address': PRODUCTION_GATEWAY + '/' + args.username,
-                  'next': 'enrol only for your first device; existing device custody is preserved'})
-            return 0
+            if not args.browser:
+                _out({'configured': True, 'already_configured': True, 'memory_address': PRODUCTION_GATEWAY + '/' + args.username,
+                      'next': 'enrol only for your first device; existing device custody is preserved'})
+                return 0
         client = MemoryClient(config, home=home, http=http, keyring_module=keyring_module)
         try:
+            if args.browser:
+                prompt = client.browser_sign_in.start(client_id=args.client_id, device_name=args.device_name,
+                                                      scopes=['memory:read', 'memory:append', 'memory:enrol'])
+                config.save(home)
+                _out(asdict(prompt))
+                return 0
             client.set_api_token(_secret('Paste your access key (input hidden, then Enter):'))
             tenant = client.tenant_public_id
             client.enclave()  # verify the actual AWS document against installed pins before declaring connection
@@ -190,7 +217,75 @@ def run(arguments, *, http=None, keyring_module=None, policy_loader=load_policy)
         raise LocalStateError(str(error)) from None
     client = MemoryClient(config, home=home, http=http, keyring_module=keyring_module)
     try:
+        if args.command == 'finish-browser-sign-in':
+            _out({**asdict(client.finish_browser_sign_in()), 'memory_enrolled_on_this_runtime': client.enrolled,
+                  'next': ('existing memory custody preserved' if client.enrolled else
+                           'private memory enrollment or approved device pairing is still required')})
+            return 0
+        if args.command == 'disconnect-browser':
+            client.browser_sign_in.disconnect()
+            _out({'disconnected': True, 'memory_custody_preserved': client.enrolled})
+            return 0
+        if args.command == 'list-hosted-grants':
+            _out(client.hosted_grants())
+            return 0
+        if args.command == 'revoke-hosted-grant':
+            client.revoke_hosted_grant(args.grant_id)
+            _out({'revoked': True})
+            return 0
+        if args.command in ('review-hosted-request', 'approve-hosted-request'):
+            active = args.command == 'approve-hosted-request'
+            warning = ('Never type a code someone sent you. The code must be on your own screen, '
+                       'in the browser where you clicked Connect.')
+            print(warning, file=sys.stderr)
+            code = _secret('Type the 12 digits from that browser:')
+
+            def choose(summary):
+                created = summary['created_at']
+                age = max(0, int(client.clock().timestamp()) - created)
+                maximum = created + summary['grant_lifetime_seconds']
+                print(f"Provider: {summary['provider']}   Private memory: {summary['private_memory_label']}", file=sys.stderr)
+                print(f"Destination: {summary['resource']}   Registered callback: {summary['redirect_uri']}", file=sys.stderr)
+                print(f"This request was created {age} seconds ago. Proposed permissions:", file=sys.stderr)
+                labels = {'memory:read': 'Recall saved memories', 'memory:append': 'Save new memories'}
+                selected = [s for s in summary['scopes'] if _line(f"{labels[s]}? Type yes to include:").lower() == 'yes']
+                if not selected:
+                    return None
+                print(f"Proposed access expires at {datetime.fromtimestamp(maximum, timezone.utc).isoformat()}.",
+                      file=sys.stderr)
+                print(('After account verification, this web chat can use your selected permissions.' if active
+                       else 'This records your choice on the device registry. The web chat still has no access.'), file=sys.stderr)
+                if _line('Type confirm to record this choice, or press Enter to cancel:') != 'confirm':
+                    return None
+                return selected, maximum
+
+            if active:
+                from .hosted_step_up import browser_step_up
+                grant = client.approve_hosted_request(code, choose=choose, step_up=lambda **b: browser_step_up(client, **b))
+                _out({'approved_grant_id': grant['grant_id'] if grant else None})
+            else:
+                _out({'inactive_confirmation_recorded': client.review_hosted_request(code, choose=choose)})
+            return 0
+        if args.command == 'set-memory-label':
+            previous = client.memory_label()
+            label = _secret('Choose your private memory label (1 to 32 letters, numbers or spaces):')
+            client.set_memory_label(label, previous=previous)
+            _out({'memory_label_set': True})
+            return 0
+        if args.command == 'request-pairing':
+            request = client.begin_pairing()
+            summary = client.pairing_summary(request)
+            _out({'request': request, 'fingerprint': summary['candidate_sha256']})
+            return 0
+        if args.command == 'finish-pairing':
+            view = client.complete_pairing()
+            status = _registry_status(view)
+            if status == 0:
+                _out({'paired': True})
+            return status
         if args.command == 'enrol':
+            if client._record().get('browser_grant') and not sys.stdin.isatty():
+                raise LocalStateError('private_enrollment_interface_required')
             enrolment = client.begin_enrolment(key_storage=args.key_storage)
             # The phrase goes to stderr with the prompts, never to stdout, which carries the JSON answer only.
             print('RECOVERY PHRASE (shown once, write it down; it is never stored or sent):', file=sys.stderr)
@@ -203,6 +298,10 @@ def run(arguments, *, http=None, keyring_module=None, policy_loader=load_policy)
             _out({'enrolled': True, 'registry': view})
             return _registry_status(view)
         if args.command == 'devices':
+            if args.check_hosted_recovery:
+                confirmed = client.check_hosted_recovery_setup()
+                _out({'recovery_setup_confirmed': confirmed})
+                return 0 if confirmed else 1
             view = client.devices()
             _out(view)
             return _registry_status(view)
@@ -285,6 +384,10 @@ def main(arguments=None, *, policy_loader=load_policy) -> int:
 
 def _err(kind: str, error: MemoryClientError) -> None:
     body = {kind: error.code}
+    if isinstance(error, PaymentRequired):
+        body['message'] = error.message
+        if error.billing_url is not None:
+            body['billing_url'] = error.billing_url
     if error.retry_after is not None:
         body['retry_after'] = error.retry_after
     if error.detail is not None and error.code in ('rotation_pending', 'memory_limits_unavailable'):
