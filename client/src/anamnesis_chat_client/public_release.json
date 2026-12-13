@@ -2,7 +2,7 @@
   "attestation_policy": {
     "kind": "nitro",
     "max_skew_seconds": 300,
-    "pcr0": "235a6ce6caece4a95fa8fe31492a134e012d238155c84ac091f791525f4cd4395226cc64817825d388e750c39c9b6077",
+    "pcr0": "f4c1e6fe3c9bf9ed7497dd54e2b7702d9ba036898792ea4e5c25af339d33a20ae54c9236ecf08f67147a62b17874fa6e",
     "pcr8": "4c6a5893613c4f782ec876b0961a723328f9e69a4c41002c43a974c6838513597290ac76d9762d6ad078596e0378110c"
   },
   "audience": "production",
@@ -13,8 +13,16 @@
     "repository": "BAAI/bge-m3",
     "revision": "5617a9f61b028005a4858fdac845db406aefb181"
   },
-  "qualification": "Canonical non-debug boot, dedicated-user/KMS handoff, eight functional checks, K2, enclave-only and parent-service restarts, and full host reboot passed on m6a for this exact signed artifact. Independently authenticated publication remains required.",
-  "release_id": "nitro-1f3ab276c8f1-production-signer-r2",
+  "predecessor_attestation_policies": [
+    {
+      "kind": "nitro",
+      "max_skew_seconds": 300,
+      "pcr0": "235a6ce6caece4a95fa8fe31492a134e012d238155c84ac091f791525f4cd4395226cc64817825d388e750c39c9b6077",
+      "pcr8": "4c6a5893613c4f782ec876b0961a723328f9e69a4c41002c43a974c6838513597290ac76d9762d6ad078596e0378110c"
+    }
+  ],
+  "qualification": "Release requires this exact signed artifact to pass the following checks on production m6a hardware with isolated test accounts. Verify the signed image and key handoff, device enrollment, full saves, semantic recall, byte-exact recovery, reconnect, account isolation, storage settlement and the K2 plaintext check. These checks exclude billing and a host reboot.",
+  "release_id": "nitro-d6881c13b9c5-production-signer-r2",
   "schema": "anamnesis.memory.client-release.v1",
   "signing_certificate": {
     "algorithm": "ecdsa-with-SHA384",
@@ -31,20 +39,21 @@
     "sha256": "993b2248881724788dcab8c644a91dfd63584b6e5604ff2037cb5541e1e38e7e"
   },
   "worker_artifact": {
-    "docker_config_digest": "sha256:19a75f01776e27ee1fae3dbd196702a80f1de853238ee220091b4c817bf43f52",
-    "eif_sha256": "1e0d552f4de934e5252618949b00a83b34a63c3fb5ec2127e65c1f38100d0d89",
+    "docker_config_digest": "sha256:9b1ef00b2d4b10dfcd46a47abd53034dde063cff5f32f682d716a7ca67979d15",
+    "eif_sha256": "6493e649c0b0668381567360f51a3f7cc5c007bf56dc3a867a11c0321c99a4a1",
     "eif_signed": true,
-    "launch_settings_sha256": "3416ae991166758788fa682027918b9a16121c2f4c7236481fa9cb74c1a3d7df",
+    "launch_settings_sha256": "bd2d35135a80444d77fce43e2f1fe93a4c42c0944cd39c2966f16393b89b6846",
     "model_manifest_sha256": "7340e7d59c7d383b2b8b2959410aed233982e5de53a2b561a3577673340e7954",
-    "oci_manifest_digest": "sha256:4b01d82154897b6f33fa7cc016bde4cfa816de330f86be06b9f6d8406c7f9fec",
-    "pcr0": "235a6ce6caece4a95fa8fe31492a134e012d238155c84ac091f791525f4cd4395226cc64817825d388e750c39c9b6077",
-    "pcr1": "4b4d5b3661b3efc12920900c80e126e4ce783c522de6c02a2a5bf7af3a2b9327b86776f188e4be1c1c404a129dbda493",
-    "pcr2": "399e07300abcffe70bd08bcc5fbb35839b1207fa0efdf878b22a60962e16f5e149baa467642bda910724408b8b51274d",
+    "oci_manifest_digest": "sha256:93b62c345bbe12337644c5f12af08c989520b763c6ca64dd800618c2afa06f34",
+    "pcr0": "f4c1e6fe3c9bf9ed7497dd54e2b7702d9ba036898792ea4e5c25af339d33a20ae54c9236ecf08f67147a62b17874fa6e",
+    "pcr1": "0343b056cd8485ca7890ddd833476d78460aed2aa161548e4e26bedf321726696257d623e8805f3f605946b3d8b0c6aa",
+    "pcr2": "9ebec052e76306c82a28ea7b09f18c78663b5368caf9a7176be5c387f5020fb221ae0f0e438608eb867ddd3d23e87f16",
     "pcr8": "4c6a5893613c4f782ec876b0961a723328f9e69a4c41002c43a974c6838513597290ac76d9762d6ad078596e0378110c",
-    "release_receipt": "eif:235a6ce6caece4a95fa8fe31492a134e012d238155c84ac091f791525f4cd4395226cc64817825d388e750c39c9b6077;pcr8:4c6a5893613c4f782ec876b0961a723328f9e69a4c41002c43a974c6838513597290ac76d9762d6ad078596e0378110c;commit:1f3ab276c8f1;image:4b01d82154897b6f33fa7cc016bde4cfa816de330f86be06b9f6d8406c7f9fec;tokenizer:21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08"
+    "release_receipt": "eif:f4c1e6fe3c9bf9ed7497dd54e2b7702d9ba036898792ea4e5c25af339d33a20ae54c9236ecf08f67147a62b17874fa6e;pcr8:4c6a5893613c4f782ec876b0961a723328f9e69a4c41002c43a974c6838513597290ac76d9762d6ad078596e0378110c;commit:d6881c13b9c5;image:93b62c345bbe12337644c5f12af08c989520b763c6ca64dd800618c2afa06f34;tokenizer:21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08",
+    "word_confirmation_v1": true
   },
   "worker_source": {
     "repository": "elfege/0_MOBIUS.ANAMNESIS.CHAT",
-    "revision": "1f3ab276c8f1f226988a2542b42902dbda1702cc"
+    "revision": "d6881c13b9c55cbaf162380e664695e07637f34f"
   }
 }

@@ -23,6 +23,14 @@ from .transport import require_safe_base_url
 CONFIG_FILE = 'client.json'
 
 
+def _production_nitro(base_url, policy) -> bool:
+    """The production gateway with a Nitro policy: only the installed release decides what it accepts."""
+    from urllib.parse import urlsplit
+    from .release import PRODUCTION_GATEWAY
+    return (urlsplit(base_url).hostname == urlsplit(PRODUCTION_GATEWAY).hostname
+            and getattr(policy, 'kind', None) == 'nitro')
+
+
 @dataclass(frozen=True)
 class TransientRetry:
     """How long the client waits on a TRANSIENT service fault (503, 502, 504, 429) before giving up.
@@ -67,8 +75,7 @@ class ClientConfig:
 
     def __post_init__(self):
         require_safe_base_url(self.base_url)
-        from urllib.parse import urlsplit
-        if urlsplit(self.base_url).hostname == 'anamnesis.chat' and getattr(self.attestation, 'kind', None) == 'nitro':
+        if _production_nitro(self.base_url, self.attestation):
             from .attestation import AttestationRefused
             from .release import installed_policy
             if self.attestation.to_json() != installed_policy().to_json():
@@ -90,8 +97,26 @@ class ClientConfig:
         base_url, username = value.get('base_url'), value.get('username')
         if not isinstance(base_url, str) or not isinstance(username, str) or not username:
             raise LocalStateError('client_config_invalid')
-        return cls(base_url.rstrip('/'), username, policy_loader(value.get('attestation')), value.get('custody', 'auto'),
-                   TransientRetry.load(value.get('transient_retry')))
+        base_url = base_url.rstrip('/')
+        return cls(base_url, username, cls._saved_policy(base_url, policy_loader(value.get('attestation'))),
+                   value.get('custody', 'auto'), TransientRetry.load(value.get('transient_retry')))
+
+    @staticmethod
+    def _saved_policy(base_url, policy):
+        """Open a production profile saved under any earlier release the installed record names.
+
+        A saved policy equal to one the installed release names as its predecessor is replaced, in memory only, by
+        the installed policy, so the enclave is verified against this release alone. client.json is not rewritten:
+        after a rollback the predecessor client opens the same profile. Any other production policy still fails in
+        __post_init__, and a new configuration can never be created with a predecessor policy.
+        """
+        if not _production_nitro(base_url, policy):
+            return policy
+        from .release import installed_policy, predecessor_policies
+        installed = installed_policy()
+        if policy.to_json() != installed.to_json() and policy.to_json() in predecessor_policies():
+            return installed
+        return policy
 
     def save(self, home: Path) -> None:
         write_private_json(Path(home) / CONFIG_FILE, self.to_json())

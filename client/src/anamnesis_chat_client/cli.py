@@ -173,8 +173,11 @@ def run(arguments, *, http=None, keyring_module=None, policy_loader=load_policy)
             raise LocalStateError('username_invalid')
         policy = installed_policy()  # rejects qualification-only records and any altered embedded measurements
         config = ClientConfig(PRODUCTION_GATEWAY, args.username, policy, args.custody)
-        if (home / 'client.json').exists():
-            # Connecting never replaces a saved identity, release policy, API token or device custody implicitly.
+        saved = (home / 'client.json').exists()
+        if saved:
+            # Connecting never replaces a saved identity, release policy, API token or device custody implicitly, and
+            # never rewrites client.json: a profile saved under an earlier release keeps its bytes, so a rollback
+            # reopens it (ClientConfig._saved_policy), and it keeps the custody it was enrolled with.
             existing = ClientConfig.load(home, policy_loader=policy_loader)
             if (existing.base_url != config.base_url or existing.username != config.username
                     or existing.attestation.to_json() != config.attestation.to_json()):
@@ -183,12 +186,14 @@ def run(arguments, *, http=None, keyring_module=None, policy_loader=load_policy)
                 _out({'configured': True, 'already_configured': True, 'memory_address': PRODUCTION_GATEWAY + '/' + args.username,
                       'next': 'enrol only for your first device; existing device custody is preserved'})
                 return 0
+            config = existing
         client = MemoryClient(config, home=home, http=http, keyring_module=keyring_module)
         try:
             if args.browser:
                 prompt = client.browser_sign_in.start(client_id=args.client_id, device_name=args.device_name,
                                                       scopes=['memory:read', 'memory:append', 'memory:enrol'])
-                config.save(home)
+                if not saved:
+                    config.save(home)
                 _out(asdict(prompt))
                 return 0
             client.set_api_token(_secret('Paste your access key (input hidden, then Enter):'))

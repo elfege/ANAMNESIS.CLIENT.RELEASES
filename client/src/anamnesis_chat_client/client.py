@@ -36,7 +36,7 @@ import httpx
 
 from . import __version__
 from .attestation import AttestedEnclave
-from .bip39 import new_entropy, phrase_from_entropy, recovery_entropy
+from .bip39 import PhraseError, new_entropy, phrase_from_entropy, recovery_entropy
 from .config import ClientConfig
 from .custody import open_custody, read_private_json, write_private_json
 from .errors import (CREDENTIAL_ALARMS, CredentialAlarm, LocalStateError, MemoryClientError, MemorySetAside, Refused,
@@ -604,11 +604,7 @@ class MemoryClient:
         if commitment != self._recovery_commitment(enrolment.recovery):
             raise LocalStateError('recovery_phrase_not_confirmed')
         tenant = self.tenant_public_id
-        receipt = None
-        if enrolment.device.phase2:
-            ceremony = files(__package__).joinpath('client.py').read_bytes()
-            receipt = enrolment.device.confirmation_receipt(
-                tenant, CLIENT_NAME + '/' + __version__, hashlib.sha256(ceremony).hexdigest())
+        receipt = self._confirmation_receipt(enrolment.device, tenant) if enrolment.device.phase2 else None
         # Share this SHORT local lock with credential refresh writers, including
         # other processes. Never hold it across network I/O or token refresh.
         with self.browser_sign_in._serialized():
@@ -648,6 +644,12 @@ class MemoryClient:
             receipt = candidate if supported else None
             self._store(unnegotiated_word_confirmation=None, pending_word_confirmation=receipt)
             return receipt
+
+    @staticmethod
+    def _confirmation_receipt(device: DeviceKey, tenant) -> dict:
+        """The device-signed word-confirmation receipt naming this client release and its ceremony source."""
+        ceremony = files(__package__).joinpath('client.py').read_bytes()
+        return device.confirmation_receipt(tenant, CLIENT_NAME + '/' + __version__, hashlib.sha256(ceremony).hexdigest())
 
     @staticmethod
     def _recovery_commitment(recovery: RecoveryKeys) -> dict:
@@ -732,6 +734,64 @@ class MemoryClient:
                 or evidence.get('device_id') != device.device_id or type(evidence.get('confirmed')) is not bool):
             raise ServiceUnavailable('hosted_recovery_check_unavailable')
         return evidence['confirmed']
+
+    def can_confirm_recovery_words(self) -> bool:
+        """Whether typing the recovery words here can record the setup receipt: this device holds its setup's recovery
+        commitment, and the signed device list names it the active first device and holds no receipt yet (the record
+        is write-once, so typed words never replace one). False for any other device.
+
+        When this is that device but the measured release does not record receipts, raises
+        LocalStateError('word_confirmation_unsupported'), as confirm_recovery_words does: the words are not asked for in
+        vain, and a caller can say the check is unavailable instead of sending this device, perhaps the only one, to
+        another device.
+        """
+        device = self._device_key()
+        if (not self.enrolled or device is None or not device.phase2
+                or self._record().get('enrolment_recovery_public_keys') is None):
+            return False
+        _, view = self._device('list', {'include_word_confirmation': True})
+        first = view['devices'][0] if view['devices'] else None
+        if not (view.get('word_confirmation') is None and isinstance(first, dict)
+                and first.get('device_id') == device.device_id
+                and first.get('enrolled_by') == 'first' and first.get('revoked_at') is None):
+            return False
+        if not supports_word_confirmation(self.enclave()):
+            raise LocalStateError('word_confirmation_unsupported')
+        return True
+
+    def confirm_recovery_words(self, typed_phrase: str) -> None:
+        """Record the word-confirmation receipt after setup, on the first device (TODO 6475).
+
+        A first device set up while the measured release did not record receipts typed its words back then too; its
+        receipt was simply never sent. The words typed now are checked here, against the recovery keys this device
+        registered at setup, before anything leaves it; then a receipt built exactly as setup builds it (this release
+        and ceremony source, signed by this device) is sent. The words never leave this device.
+        """
+        device = self._device_key()
+        if not self.enrolled or device is None or not device.phase2:
+            raise LocalStateError('enrolled_phase2_device_required')
+        commitment = self._record().get('enrolment_recovery_public_keys')
+        if commitment is None:
+            raise LocalStateError('recovery_backup_commitment_unavailable')
+        try:
+            typed = RecoveryKeys(recovery_entropy(' '.join(str(typed_phrase).lower().split())))
+        except PhraseError:
+            raise LocalStateError('recovery_phrase_not_confirmed') from None
+        if self._recovery_commitment(typed) != commitment:
+            raise LocalStateError('recovery_phrase_not_confirmed')
+        if not supports_word_confirmation(self.enclave()):
+            raise LocalStateError('word_confirmation_unsupported')
+        receipt = self._confirmation_receipt(device, self.tenant_public_id)
+        try:
+            _, view = self._device('word-confirmation', {'word_confirmation': receipt})
+        except (MemoryClientError, httpx.HTTPError):
+            # The record is write-once and every signature is new, so after a reply lost behind an accepted receipt
+            # this one is refused. Only the enclave-signed setup check says whether the words are now confirmed.
+            if self.check_hosted_recovery_setup():
+                return
+            raise
+        if view.get('word_confirmation') != receipt:
+            raise CredentialAlarm('word_confirmation_receipt_mismatch')
 
     def review_hosted_request(self, user_code: str, *, choose: Callable[[dict], tuple[list[str], int] | None]) -> bool:
         """Show a request from the measured issuer; record only the scopes and UTC expiry the user selects.

@@ -1,0 +1,16 @@
+{
+  "audience": "production",
+  "ceremony_sha256": "84f96f8785f08cf67fd64061a89ba5ae985c0ab7d281159f8d3ad9b98c66ded1",
+  "client_source_tree_sha256": "12788ad31da0b785401511abb7f4facdf520342881fa83c2a8747ed070007f94",
+  "client_version": "0.3.2",
+  "independent_publication": "required; same-origin download is not an independent trust anchor",
+  "release_version": "v0.3.10",
+  "schema": "anamnesis.memory.client-distribution.v1",
+  "source_path": "clients/python",
+  "source_repository": "elfege/0_MOBIUS.ANAMNESIS.CHAT",
+  "source_revision": "504b15c81eb31bc67be9fbf204e5d1148ab5f32d",
+  "source_zip_sha256": "e941d4520aeb2eab1c2be1365340334905970c025ed9d27458eb40189b0c5093",
+  "wheel_sha256": "2c25e34eb2b7d3d9a7d024b486fef413389599490549183c0b847437a4f9e041",
+  "worker_release_id": "nitro-d6881c13b9c5-production-signer-r2",
+  "worker_release_record_sha256": "1a6419b592f5fa20edb5c0decb8f68116ccaaaf758fa2fa86abe4a8787e7f68f"
+}

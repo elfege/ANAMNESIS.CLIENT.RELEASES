@@ -4,16 +4,16 @@ This client keeps your private memory keys in the trusted tool runtime that you 
 
 Install a reviewed release
 
-Use Python 3.12 or newer. Download the reviewed client wheel and SHA256SUMS from the independent release-only repository, https://github.com/elfege/ANAMNESIS.CLIENT.RELEASES/releases . Verify that release's source revision and wheel SHA256 against its immutable release record. A checksum served beside a download by anamnesis.chat alone is not independent verification. Version0.2.0 is the existing published client; this source candidate adds browser approval in0.3.0, which needs its own governed publication before installation from a release. Do not overwrite an older client version with different bytes.
+Use Python 3.12 or newer. Download the reviewed client wheel and SHA256SUMS from the independent release-only repository, https://github.com/elfege/ANAMNESIS.CLIENT.RELEASES/releases . Verify that release's source revision and wheel SHA256 against its immutable release record. A checksum served beside a download by anamnesis.chat alone is not independent verification. Version 0.3.0 is the existing published client. This source candidate, 0.3.2, adds recovery-word confirmation after setup and keeps a profile saved under an earlier release; it needs its own governed publication before installation from a release. Do not overwrite an older client version with different bytes.
 
 Linux/macOS terminal:
   python3 -m venv anamnesis-client
-  anamnesis-client/bin/python -m pip install ./anamnesis_chat_client-0.3.0-py3-none-any.whl
+  anamnesis-client/bin/python -m pip install ./anamnesis_chat_client-0.3.2-py3-none-any.whl
   anamnesis-client/bin/anamnesis-memory release-info
 
 Windows PowerShell:
   py -3.12 -m venv anamnesis-client
-  .\anamnesis-client\Scripts\python.exe -m pip install .\anamnesis_chat_client-0.3.0-py3-none-any.whl
+  .\anamnesis-client\Scripts\python.exe -m pip install .\anamnesis_chat_client-0.3.2-py3-none-any.whl
   .\anamnesis-client\Scripts\anamnesis-memory.exe release-info
 
 The command examples below use anamnesis-memory; use its full path from the environment above. These are Python client instructions, not a claim of qualified native installers or every desktop keyring.
